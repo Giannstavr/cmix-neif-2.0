@@ -1,0 +1,22 @@
+# Build & benchmark artifacts (never committed)
+.build/
+bench_work/
+comp9
+archive9
+enwik9
+enwik9.zip
+enwik9_uncompressed
+ppm.page
+*.o
+cmix
+cmix_aux
+sstrip
+cmix.map
+cmix.unpacked
+cmix.unpacked.map
+symbol_order.txt
+pak_pack/
+run/
+__pycache__/
+*.pyc
+*.log
