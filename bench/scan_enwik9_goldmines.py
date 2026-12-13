@@ -38,19 +38,21 @@ REF_STREAM_SIZE = 501062281
 def load_stream_rate(repo_root: Path) -> List[dict]:
     rows = []
     tsv = repo_root / "doc" / "stream_rate.tsv"
+    idx = 0
     with open(tsv, "r", encoding="utf-8") as f:
         for ln in f:
             ln = ln.strip()
-            if not ln or ln.startswith("#") or ln.startswith("window"):
+            if not ln or ln.startswith("#") or ln.startswith("from_byte"):
                 continue
             p = ln.split("\t")
+            idx += 1
             rows.append(
                 {
-                    "idx": int(p[0]),
-                    "from": int(p[1]),
-                    "to": int(p[2]),
-                    "coded_b": int(p[3]),
-                    "bpb": float(p[4]),
+                    "idx": idx,
+                    "from": int(p[0]),
+                    "to": int(p[1]),
+                    "coded_b": int(p[2]),
+                    "bpb": float(p[3]),
                 }
             )
     return rows

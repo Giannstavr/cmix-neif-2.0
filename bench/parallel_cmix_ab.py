@@ -226,8 +226,8 @@ def run_one_variant(
                 max_rss = max(max_rss, rss)
                 win_b = out_b - prev_out
                 prev_out = out_b
-                ref_b = ref_rows[idx - 1]["coded_b"]
-                cum_ref = sum(r["coded_b"] for r in ref_rows[:idx])
+                ref_b = ref_rows[idx - 1][2]
+                cum_ref = sum(r[2] for r in ref_rows[:idx])
                 obs.append(
                     {
                         "idx": idx,
