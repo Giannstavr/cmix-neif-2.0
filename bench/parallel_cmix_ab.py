@@ -167,12 +167,25 @@ def patch_sem_t65(build_dir: Path) -> None:
     _set_sem_const(build_dir, "kTE3", "20", "65")
 
 
+def patch_sem_t80(build_dir: Path) -> None:
+    _set_sem_const(build_dir, "kTE3", "20", "80")
+
+
+def patch_sem_g256(build_dir: Path) -> None:
+    _set_sem_const(build_dir, "kGap", "1024", "256")
+
+
 def patch_fw_topk64(build_dir: Path) -> None:
     _set_fw_const(build_dir, "FW_TOPK", "32", "64")
 
 
 def patch_fw_topk128(build_dir: Path) -> None:
     _set_fw_const(build_dir, "FW_TOPK", "32", "128")
+
+
+def patch_fw_k4_top128_rw15(build_dir: Path) -> None:
+    _set_fw_const(build_dir, "FW_TOPK", "32", "128")
+    _patch_fw_rewarm(build_dir, 0.015, 512.0)
 
 
 def patch_fw_k6_topk64(build_dir: Path) -> None:
@@ -191,6 +204,17 @@ def patch_combo_t50_k8_top96_rw(build_dir: Path) -> None:
     patch_fw_k8_topk96_rw(build_dir)
 
 
+def patch_combo_t80_top128_rw15(build_dir: Path) -> None:
+    patch_sem_t80(build_dir)
+    patch_fw_k4_top128_rw15(build_dir)
+
+
+def patch_combo_t80_g256_top128_rw15(build_dir: Path) -> None:
+    patch_sem_t80(build_dir)
+    patch_sem_g256(build_dir)
+    patch_fw_k4_top128_rw15(build_dir)
+
+
 BUILTIN_VARIANTS: Dict[str, Callable[[Path], None]] = {
     "baseline": patch_none,
     "sem_gap2048": patch_sem_gap2048,
@@ -199,11 +223,15 @@ BUILTIN_VARIANTS: Dict[str, Callable[[Path], None]] = {
     "sem_t40": patch_sem_t40,
     "sem_t50": patch_sem_t50,
     "sem_t65": patch_sem_t65,
+    "sem_t80": patch_sem_t80,
     "fw_topk64": patch_fw_topk64,
     "fw_topk128": patch_fw_topk128,
+    "fw_k4_top128_rw15": patch_fw_k4_top128_rw15,
     "fw_k6_topk64": patch_fw_k6_topk64,
     "fw_k8_topk96_rw": patch_fw_k8_topk96_rw,
     "combo_t50_k8_top96_rw": patch_combo_t50_k8_top96_rw,
+    "combo_t80_top128_rw15": patch_combo_t80_top128_rw15,
+    "combo_t80_g256_top128_rw15": patch_combo_t80_g256_top128_rw15,
 }
 
 
@@ -368,6 +396,16 @@ def run_one_variant(
     shutil.rmtree(run_dir, ignore_errors=True)
     cum_ours = obs[-1]["cum_ours_b"]
     cum_ref = obs[-1]["cum_ref_b"]
+    # Zone subtotals: text-start+redirs (wins 28..45) and pure main articles (wins 46..n_wins)
+    art_ours = sum(w["ours_b"] for w in obs if w["idx"] >= 46)
+    art_ref = sum(w["ref_b"] for w in obs if w["idx"] >= 46)
+    art_diff = art_ours - art_ref
+    txt_ours = sum(w["ours_b"] for w in obs if w["idx"] >= 28)
+    txt_ref = sum(w["ref_b"] for w in obs if w["idx"] >= 28)
+    txt_diff = txt_ours - txt_ref
+    # Project exact main-article delta onto 446 MB main articles (78.0 MB coded in official S!)
+    art_wins = sum(1 for w in obs if w["idx"] >= 46)
+    proj_main_kb = (art_diff / max(art_ref, 1)) * 77_977_000.0 / 1024.0 if art_wins > 0 else 0.0
     return {
         "variant": variant_name,
         "n_windows": n_wins,
@@ -375,9 +413,16 @@ def run_one_variant(
         "cum_ours_b": cum_ours,
         "cum_ref_b": cum_ref,
         "cum_diff_b": cum_ours - cum_ref,
+        "text_diff_b": txt_diff,
+        "main_art_wins": art_wins,
+        "main_art_ours_b": art_ours,
+        "main_art_ref_b": art_ref,
+        "main_art_diff_b": art_diff,
+        "proj_full_main_kb": round(proj_main_kb, 1),
         "peak_rss_gib": round(max_rss / 1024.0, 3),
         "encode_wall_s": round(enc_s, 1),
         "decode_bit_exact": decode_ok,
+        "windows": obs,
     }
 
 
@@ -385,7 +430,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="4x Parallel Full-Stack cmix_bench A/B Verifier")
     ap.add_argument("--variants", type=str, default="baseline,sem_gap2048,sem_zscore,sem_gap2048_zscore",
                     help="Comma-separated built-in variant names")
-    ap.add_argument("--zone", choices=["meta", "census", "full48", "custom"], default="full48")
+    ap.add_argument("--zone", choices=["meta", "census", "full48", "full55", "custom"], default="full55")
     ap.add_argument("--stop-pct", type=float, default=4.8)
     ap.add_argument("--stream", type=str, default="/content/drive/MyDrive/hutter_sub100/cmix_neif_2_baseline/coder_stream_501mb.bin")
     ap.add_argument("--work-dir", type=str, default="/tmp/cmix_par_ab")
@@ -408,10 +453,14 @@ def main() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
         return
 
-    zone_wins = {"meta": 8, "census": 27, "full48": 48}
+    zone_wins = {"meta": 8, "census": 27, "full48": 48, "full55": 55}
     n_wins = zone_wins[args.zone] if args.zone != "custom" else max(1, int(round(args.stop_pct * 10)))
     stop_bytes = n_wins * 501070
     ref_rows = vb.load_ref_stream_rate(repo_root)
+
+    if not shutil.which("clang++-18") or not shutil.which("lld-18"):
+        print("[Toolchain] Installing clang-18 + lld-18 via install.sh...", flush=True)
+        vb.stage_install(repo_root)
 
     work_dir = Path(args.work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -449,15 +498,16 @@ def main() -> None:
             results.append(fut.result())
 
     results.sort(key=lambda r: r["cum_ours_b"])
-    print("\n" + "=" * 96, flush=True)
-    print(f"FULL-STACK RESULTS ({n_wins} windows = {stop_bytes/1e6:.2f} MB, wall={ (time.time()-t_run)/60:.1f} min):", flush=True)
-    print(f"  {'Variant':22s} | {'Coded B':>10s} | {'vs Ref B':>10s} | {'RSS GiB':>7s} | {'Wall s':>7s} | {'SHA256 Dec':>10s}")
+    print("\n" + "=" * 110, flush=True)
+    print(f"FULL-STACK RESULTS ({n_wins} windows = {stop_bytes/1e6:.2f} MB, wall={(time.time()-t_run)/60:.1f} min):", flush=True)
+    print(f"  {'Variant':28s} | {'Coded B':>10s} | {'All Diff':>9s} | {'Art Diff':>9s} | {'ProjMain':>9s} | {'RSS':>5s} | {'Wall':>6s} | {'SHA256':>6s}")
     for r in results:
         print(
-            f"  {r['variant']:22s} | {r['cum_ours_b']:10,d} | {r['cum_diff_b']:+10,d} | "
-            f"{r['peak_rss_gib']:7.2f} | {r['encode_wall_s']:7.1f} | {str(r['decode_bit_exact']):>10s}"
+            f"  {r['variant']:28s} | {r['cum_ours_b']:10,d} | {r['cum_diff_b']:+9,d} | "
+            f"{r['main_art_diff_b']:+9,d} | {r['proj_full_main_kb']:+8.1f}K | {r['peak_rss_gib']:5.2f} | "
+            f"{r['encode_wall_s']:6.0f} | {str(r['decode_bit_exact']):>6s}"
         )
-    print("=" * 96, flush=True)
+    print("=" * 110, flush=True)
 
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
