@@ -590,10 +590,94 @@ def patch_sparse_priors_writer(root: str) -> None:
     _replace_once(tp, old, new, "PILLAR1_SPARSE_TOPK")
 
 
-def apply_all(root: str, sparse_priors: bool = False) -> None:
+def patch_asymmetric_windows(root: str, windows: tuple[int, int, int, int]) -> None:
+    """Patch attn.h & model_opt.cpp for per-layer Asymmetric Sliding Windows (e.g.
+    [1024, 2048, 2048, 3072] -> same 8,192 total KV slots = 0% extra CPU time, +50% longer
+    verbatim recall in final layer 15!)."""
+    max_w = max(windows)
+    assert all(w >= 256 and w % 32 == 0 for w in windows), f"Invalid windows: {windows}"
+    if windows == (2048, 2048, 2048, 2048):
+        return
+    attn_h = os.path.join(root, "src", "tf1", "opt", "attn.h")
+    _replace_once(
+        attn_h,
+        "constexpr int ATTN_WIN = 2048;\n",
+        f"constexpr int ATTN_WIN = {max_w};  // PILLAR1_ASYM_WIN\n",
+        "PILLAR1_ASYM_WIN",
+    )
+    mo = os.path.join(root, "src", "tf1", "opt", "model_opt.cpp")
+    w_arr = ", ".join(str(w) for w in windows)
+    _replace_once(
+        mo,
+        "constexpr int WIN = ATTN_WIN, ROPE_LEN = 131072;\n",
+        f"constexpr int WIN = ATTN_WIN, ROPE_LEN = 131072;\n"
+        f"constexpr int VAN_WIN[NVAN] = {{{w_arr}}};  // PILLAR1_ASYM_WIN_ARR\n",
+        "PILLAR1_ASYM_WIN_ARR",
+    )
+    _replace_once(
+        mo,
+        "    const int slot = static_cast<int>(tj % WIN);\n"
+        "    const int64_t nn = tj + 1;\n"
+        "    if (!((3 & 2) && 1) && kind == AttnKind::KVF32) {\n"
+        "      {\n"
+        "        PSCOPE(PS_AT_INSERT);\n"
+        "        attn_kv_insert(kvf[vi], slot, kk, vv);\n"
+        "      }\n"
+        "      if (kv_only) return;\n"
+        "      PSCOPE(PS_AT_STEP);\n"
+        "      if (nn < WIN)\n"
+        "        attn_step_var(kvf[vi], qq, L.coef, L.sv, static_cast<int>(nn), pre, 0.0f);\n"
+        "      else\n"
+        "        attn_step_fixed(kvf[vi], qq, L.coef, L.sv, pre, 0.0f);\n"
+        "    } else {\n"
+        "      {\n"
+        "        PSCOPE(PS_AT_INSERT);\n"
+        "        attn_kv_insert(kvi[vi], slot, kk, vv);\n"
+        "      }\n"
+        "      if (kv_only) return;\n"
+        "      PSCOPE(PS_AT_STEP);\n"
+        "      if (nn < WIN)\n"
+        "        attn_step_var(kvi[vi], qq, L.coef, L.sv, static_cast<int>(nn), pre, 0.0f);\n"
+        "      else\n"
+        "        attn_step_fixed(kvi[vi], qq, L.coef, L.sv, pre, 0.0f);\n"
+        "    }\n",
+        "    const int win_i = VAN_WIN[vi];  // PILLAR1_ASYM_WIN_STEP\n"
+        "    const int slot = static_cast<int>(tj % win_i);\n"
+        "    const int64_t nn = tj + 1;\n"
+        "    const int n_valid = static_cast<int>(nn < win_i ? nn : win_i);\n"
+        "    if (!((3 & 2) && 1) && kind == AttnKind::KVF32) {\n"
+        "      {\n"
+        "        PSCOPE(PS_AT_INSERT);\n"
+        "        attn_kv_insert(kvf[vi], slot, kk, vv);\n"
+        "      }\n"
+        "      if (kv_only) return;\n"
+        "      PSCOPE(PS_AT_STEP);\n"
+        "      if (n_valid == WIN)\n"
+        "        attn_step_fixed(kvf[vi], qq, L.coef, L.sv, pre, 0.0f);\n"
+        "      else\n"
+        "        attn_step_var(kvf[vi], qq, L.coef, L.sv, n_valid, pre, 0.0f);\n"
+        "    } else {\n"
+        "      {\n"
+        "        PSCOPE(PS_AT_INSERT);\n"
+        "        attn_kv_insert(kvi[vi], slot, kk, vv);\n"
+        "      }\n"
+        "      if (kv_only) return;\n"
+        "      PSCOPE(PS_AT_STEP);\n"
+        "      if (n_valid == WIN)\n"
+        "        attn_step_fixed(kvi[vi], qq, L.coef, L.sv, pre, 0.0f);\n"
+        "      else\n"
+        "        attn_step_var(kvi[vi], qq, L.coef, L.sv, n_valid, pre, 0.0f);\n"
+        "    }\n",
+        "PILLAR1_ASYM_WIN_STEP",
+    )
+
+
+def apply_all(root: str, sparse_priors: bool = False, windows: tuple[int, int, int, int] = (2048, 2048, 2048, 2048)) -> None:
     patch_weights_io_compressed(root)
     patch_qmat_dense_and_sparse(root)
     patch_arena_and_model_opt(root)
+    if windows != (2048, 2048, 2048, 2048):
+        patch_asymmetric_windows(root, windows)
     if sparse_priors:
         patch_sparse_priors_writer(root)
 
@@ -603,9 +687,13 @@ def main() -> None:
     ap.add_argument("dst_root", help="Staging copy of cmix-neif-2.0 to patch")
     ap.add_argument("--sparse-priors", action="store_true",
                     help="Also patch trainmodes HalfFileWriter for NEIF_TF1_SPARSE_TOPK")
+    ap.add_argument("--windows", default="2048,2048,2048,2048",
+                    help="4 vanilla attention windows, e.g. 1024,2048,2048,3072")
     args = ap.parse_args()
-    apply_all(args.dst_root, sparse_priors=args.sparse_priors)
-    print(f"[int5_cpp_patch] Successfully patched {args.dst_root} (sparse_priors={args.sparse_priors})")
+    ws = tuple(int(x) for x in args.windows.split(","))
+    assert len(ws) == 4
+    apply_all(args.dst_root, sparse_priors=args.sparse_priors, windows=ws)
+    print(f"[int5_cpp_patch] Successfully patched {args.dst_root} (sparse_priors={args.sparse_priors}, windows={ws})")
 
 
 if __name__ == "__main__":

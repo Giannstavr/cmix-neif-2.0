@@ -244,6 +244,7 @@ def build_variant_cmix_bench(
     patch_fn: Callable[[Path], None],
     use_pgo: bool,
     enable_int5: bool = False,
+    windows: tuple[int, int, int, int] = (2048, 2048, 2048, 2048),
 ) -> Path:
     bdir = work_dir / f"build_{variant_name}"
     if bdir.exists():
@@ -262,11 +263,13 @@ def build_variant_cmix_bench(
     runner_p = bdir / "src" / "runner.cpp"
     runner_p.write_text(vb.patch_runner_for_bench(runner_p.read_text(encoding="utf-8")), encoding="utf-8")
 
-    # Apply optional Pillar 1 INT5 AVX2 + ENC_INT5W container decoder patch
+    # Apply optional Pillar 1 INT5 AVX2 + ENC_INT5W + Asymmetric Window patches
     cc_flags = "clang++-18 -DBENCH_PROBE=1"
     if enable_int5:
-        int5_cpp_patch.apply_all(str(bdir), sparse_priors=False)
+        int5_cpp_patch.apply_all(str(bdir), sparse_priors=False, windows=windows)
         cc_flags += " -DNEIF_ALLOW_CUSTOM_WEIGHTS=1"
+    elif windows != (2048, 2048, 2048, 2048):
+        int5_cpp_patch.patch_asymmetric_windows(str(bdir), windows)
 
     # Apply the variant's own C++ patch
     patch_fn(bdir)
@@ -455,10 +458,13 @@ def main() -> None:
     ap.add_argument("--no-decode-check", action="store_true")
     ap.add_argument("--int5", action="store_true", help="Enable Pillar 1 INT5 AVX2 kernels + ENC_INT5W NP2 decoder")
     ap.add_argument("--weights", type=str, default="", help="Optional custom .c5 weights path (implies --int5)")
+    ap.add_argument("--windows", type=str, default="2048,2048,2048,2048", help="4 vanilla attention windows, e.g. 1024,2048,2048,3072")
     ap.add_argument("--self-test", action="store_true", help="Dry-run test all built-in variant patches locally")
     args = ap.parse_args()
     enable_int5 = args.int5 or bool(args.weights)
     weights_p = Path(args.weights).resolve() if args.weights else None
+    win_tuple = tuple(int(x) for x in args.windows.split(","))
+    assert len(win_tuple) == 4
 
     repo_root = Path(__file__).resolve().parent.parent
     if args.self_test:
@@ -500,9 +506,10 @@ def main() -> None:
     for v in vlist:
         t0 = time.time()
         bins[v] = build_variant_cmix_bench(
-            repo_root, work_dir, v, BUILTIN_VARIANTS[v], use_pgo=not args.no_pgo, enable_int5=enable_int5
+            repo_root, work_dir, v, BUILTIN_VARIANTS[v], use_pgo=not args.no_pgo,
+            enable_int5=enable_int5, windows=win_tuple,
         )
-        print(f"  [Built] {v:20s} in {time.time() - t0:.1f}s (int5={enable_int5})", flush=True)
+        print(f"  [Built] {v:20s} in {time.time() - t0:.1f}s (int5={enable_int5}, win={win_tuple})", flush=True)
 
     # Run up to max_parallel variants concurrently (each uses 1 core + ~9.8 GiB RAM)
     t_run = time.time()
