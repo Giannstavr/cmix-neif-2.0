@@ -504,18 +504,19 @@ def run_cpp_vs_jax_parity(
     doc_id = jnp.asarray(np.where(np.arange(T) < 128, 0, 1)[None, :], dtype=jnp.int32)
     pos_id = jnp.asarray((np.arange(T) % 128)[None, :], dtype=jnp.int32)
 
-    for label, dt in (("FP32", jnp.float32), ("BF16", jnp.bfloat16)):
+    for label, dt, prec in (("FP32", jnp.float32, "highest"), ("BF16", jnp.bfloat16, "default")):
         cfg = m.ModelConfig(attn_impl="dense", compute_dtype=dt, remat=False, quantize=True)
-        lg = jax.jit(functools.partial(m.forward_logits, cfg=cfg))(
-            p_jax, q_jax,
-            jnp.asarray(tok[None, :], dtype=jnp.int32),
-            jnp.asarray(p1[None, :], dtype=jnp.int32),
-            jnp.asarray(p2[None, :], dtype=jnp.int32),
-            jnp.asarray(mb[None, :], dtype=jnp.int32),
-            jnp.asarray(mc[None, :], dtype=jnp.int32),
-            jnp.asarray(priors[None, :, :], dtype=jnp.float32),
-            doc_id, pos_id, jnp.asarray(r_sin), jnp.asarray(r_cos),
-        )
+        with jax.default_matmul_precision(prec):
+            lg = jax.jit(functools.partial(m.forward_logits, cfg=cfg))(
+                p_jax, q_jax,
+                jnp.asarray(tok[None, :], dtype=jnp.int32),
+                jnp.asarray(p1[None, :], dtype=jnp.int32),
+                jnp.asarray(p2[None, :], dtype=jnp.int32),
+                jnp.asarray(mb[None, :], dtype=jnp.int32),
+                jnp.asarray(mc[None, :], dtype=jnp.int32),
+                jnp.asarray(priors[None, :, :], dtype=jnp.float32),
+                doc_id, pos_id, jnp.asarray(r_sin), jnp.asarray(r_cos),
+            )
         jax_probs = np.asarray(jax.nn.softmax(lg[0], axis=-1), dtype=np.float32)
         max_dp = float(np.max(np.abs(jax_probs - cpp_probs)))
         mean_dp = float(np.mean(np.abs(jax_probs - cpp_probs)))
