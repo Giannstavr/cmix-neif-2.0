@@ -405,7 +405,7 @@ int run_tf_mode(const std::string& mode, const std::string& weights_path,
     std::fwrite(&hdr, sizeof(hdr), 1, dfp);
   }
 
-  fx2::opt::TransformerOpt opt(weights_path.c_str(), fx2::opt::AttnKind::KVF32);
+  fx2::opt::TransformerOpt opt(weights_path.c_str(), fx2::opt::AttnKind::KVI8);
   opt.begin_article(0);
   FastCausalPrior prior;
 
