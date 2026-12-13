@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Callable, Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import int5_cpp_patch  # noqa: E402
 import verify_baseline as vb  # noqa: E402
 
 
@@ -241,6 +242,7 @@ def build_variant_cmix_bench(
     variant_name: str,
     patch_fn: Callable[[Path], None],
     use_pgo: bool,
+    enable_int5: bool = False,
 ) -> Path:
     bdir = work_dir / f"build_{variant_name}"
     if bdir.exists():
@@ -260,6 +262,13 @@ def build_variant_cmix_bench(
     runner_p.write_text(vb.patch_runner_for_bench(runner_p.read_text(encoding="utf-8")), encoding="utf-8")
     mb_p = bdir / "src" / "metablock.h"
     mb_p.write_text(vb.patch_metablock_for_bench(mb_p.read_text(encoding="utf-8")), encoding="utf-8")
+
+    # Apply optional Pillar 1 INT5 AVX2 + ENC_INT5W container decoder patch
+    if enable_int5:
+        int5_cpp_patch.apply_all(str(bdir), sparse_priors=False)
+        mk_p = bdir / "makefile"
+        mk_txt = mk_p.read_text(encoding="utf-8")
+        mk_p.write_text(mk_txt.replace("-std=c++20", "-std=c++20 -DNEIF_ALLOW_CUSTOM_WEIGHTS=1"), encoding="utf-8")
 
     # Apply the variant's own C++ patch
     patch_fn(bdir)
@@ -289,6 +298,7 @@ def run_one_variant(
     stop_bytes: int,
     n_wins: int,
     decode_check: bool,
+    weights_path: Path | None = None,
 ) -> dict:
     run_dir = work_dir / f"run_{variant_name}"
     if run_dir.exists():
@@ -299,8 +309,9 @@ def run_one_variant(
     dict_dst = run_dir / ".dict"
     dict_bytes = (repo_root / "dictionary" / "english.dic").read_bytes().replace(b"\r\n", b"\n")
     dict_dst.write_bytes(dict_bytes)
-    w_src = repo_root / "weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5"
-    os.symlink(w_src, run_dir / w_src.name)
+    w_name = "weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5"
+    w_src = weights_path.resolve() if weights_path is not None else (repo_root / w_name)
+    os.symlink(w_src, run_dir / w_name)
 
     payload_path = run_dir / "payload.bin"
     env = os.environ.copy()
@@ -438,8 +449,12 @@ def main() -> None:
     ap.add_argument("--max-parallel", type=int, default=4, help="Max concurrent cmix processes (each ~9.8 GiB RSS; 4 fits 51 GiB RAM!)")
     ap.add_argument("--no-pgo", action="store_true", help="Skip PGO/LTO for faster ~20s compile")
     ap.add_argument("--no-decode-check", action="store_true")
+    ap.add_argument("--int5", action="store_true", help="Enable Pillar 1 INT5 AVX2 kernels + ENC_INT5W NP2 decoder")
+    ap.add_argument("--weights", type=str, default="", help="Optional custom .c5 weights path (implies --int5)")
     ap.add_argument("--self-test", action="store_true", help="Dry-run test all built-in variant patches locally")
     args = ap.parse_args()
+    enable_int5 = args.int5 or bool(args.weights)
+    weights_p = Path(args.weights).resolve() if args.weights else None
 
     repo_root = Path(__file__).resolve().parent.parent
     if args.self_test:
@@ -480,8 +495,10 @@ def main() -> None:
     bins: Dict[str, Path] = {}
     for v in vlist:
         t0 = time.time()
-        bins[v] = build_variant_cmix_bench(repo_root, work_dir, v, BUILTIN_VARIANTS[v], use_pgo=not args.no_pgo)
-        print(f"  [Built] {v:20s} in {time.time() - t0:.1f}s", flush=True)
+        bins[v] = build_variant_cmix_bench(
+            repo_root, work_dir, v, BUILTIN_VARIANTS[v], use_pgo=not args.no_pgo, enable_int5=enable_int5
+        )
+        print(f"  [Built] {v:20s} in {time.time() - t0:.1f}s (int5={enable_int5})", flush=True)
 
     # Run up to max_parallel variants concurrently (each uses 1 core + ~9.8 GiB RAM)
     t_run = time.time()
@@ -490,7 +507,8 @@ def main() -> None:
         futs = {
             ex.submit(
                 run_one_variant,
-                v, bins[v], repo_root, work_dir, stream_local, ref_rows, stop_bytes, n_wins, not args.no_decode_check
+                v, bins[v], repo_root, work_dir, stream_local, ref_rows, stop_bytes, n_wins,
+                not args.no_decode_check, weights_p
             ): v
             for v in vlist
         }
