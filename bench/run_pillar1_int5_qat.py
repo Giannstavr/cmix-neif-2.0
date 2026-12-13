@@ -326,9 +326,10 @@ def _patch_sparse_prior_loader(tree_dir: Path) -> None:
 
 
 def build_probe_package(enwik9: Path, pkg_work: Path, tree_dir: Path, prefix_mb: int) -> Path:
-    """Run unmodified build_package.sh with PREFIX=<prefix_mb * 1e6> (~25 min CPU, ~22 GB disk)."""
+    """Run unmodified build_package.sh with PREFIX=<prefix_mb * 1e6> (~30 min CPU, ~25 GB disk)."""
     pkg_dir = pkg_work / "pkg"
-    if (pkg_dir / "zeilen.dump").is_file() and (pkg_dir / "ppmd-probs.float16").is_file():
+    priors_dir = pkg_work / "priors"
+    if (pkg_dir / "zeilen.dump").is_file() and (pkg_dir / "ppmd-probs.float16").is_file() and (pkg_work / "STAGE4.ok").is_file():
         print(f"[Package] Reusing existing probe package at {pkg_dir}", flush=True)
         return pkg_dir
 
@@ -341,7 +342,7 @@ def build_probe_package(enwik9: Path, pkg_work: Path, tree_dir: Path, prefix_mb:
         "ORDER": str(REPO_ROOT / "src" / "readalike_prepr" / "data" / "new_article_order"),
         "PREFIX": str(int(prefix_mb) * 1_000_000),
         "WORK": str(pkg_work),
-        "PRIORS": str(pkg_dir),
+        "PRIORS": str(priors_dir),
         "PKG": str(pkg_dir),
         "TRAIN_TREE": str(tree_dir),
         "PYTHON_TORCH": sys.executable,
@@ -350,7 +351,12 @@ def build_probe_package(enwik9: Path, pkg_work: Path, tree_dir: Path, prefix_mb:
         "DISK_MIN_GIB": "15",
     })
     run_cmd(["bash", str(REPO_ROOT / "training" / "tf" / "2_package" / "build_package.sh")], env=env)
-    assert (pkg_dir / "zeilen.dump").is_file() and (pkg_dir / "ppmd-probs.float16").is_file()
+    # Symlink trimmed priors into pkg_dir so PK_DUMP_DIR == TFT_DATA_DIR == pkg_dir
+    p_dst = pkg_dir / "ppmd-probs.float16"
+    p_src = priors_dir / "ppmd-probs.float16"
+    if not p_dst.exists() and p_src.is_file():
+        os.symlink(p_src, p_dst)
+    assert (pkg_dir / "zeilen.dump").is_file() and p_dst.exists()
     return pkg_dir
 
 
