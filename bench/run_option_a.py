@@ -33,13 +33,17 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-def patch_model_opt_for_fw_ab(src: str) -> str:
+def patch_model_opt_for_fw_ab(src: str, fwk: int = 4) -> str:
     """
     Surgical /tmp-only patch to src/tf1/opt/model_opt.cpp adding runtime env knobs
-    for Fast-Weight Head A/B experiments. When no env vars are set, behavior is
-    100% bit-identical to production model_opt.cpp.
+    for Fast-Weight Head A/B experiments (plus compile-time FWK layer count).
+    When fwk=4 and no env vars are set, behavior is 100% bit-identical to production.
     """
     out = src
+    if fwk != 4:
+        fwk_anchor = "  static constexpr int FWK = 4;\n"
+        assert fwk_anchor in out, "Cannot locate FWK = 4 in model_opt.cpp"
+        out = out.replace(fwk_anchor, f"  static constexpr int FWK = {fwk};\n", 1)
 
     # 1. Add runtime config fields + dual-timescale local fast-weight buffer members
     member_anchor = "  float* fw_dW;\n"
@@ -208,8 +212,8 @@ def patch_model_opt_for_fw_ab(src: str) -> str:
     return out
 
 
-def build_tf1_fast_ab(repo_root: Path, build_dir: Path) -> Path:
-    """Compile bench/tf1_fast_ab.cpp against patched /tmp copy of src/tf1/ in ~6s."""
+def build_tf1_fast_ab(repo_root: Path, build_dir: Path, fwk: int = 4) -> Path:
+    """Compile bench/tf1_fast_ab.cpp against patched /tmp copy of src/tf1/ in ~4s."""
     if build_dir.exists():
         shutil.rmtree(build_dir)
     build_dir.mkdir(parents=True)
@@ -222,7 +226,7 @@ def build_tf1_fast_ab(repo_root: Path, build_dir: Path) -> Path:
 
     # Apply runtime Fast-Weight patch ONLY in /tmp build copy
     mopt = build_dir / "src" / "tf1" / "opt" / "model_opt.cpp"
-    mopt.write_text(patch_model_opt_for_fw_ab(mopt.read_text(encoding="utf-8")), encoding="utf-8")
+    mopt.write_text(patch_model_opt_for_fw_ab(mopt.read_text(encoding="utf-8"), fwk=fwk), encoding="utf-8")
 
     # Compile in parallel using clang++-18 (exact same AVX2 + precise FP flags as makefile!)
     cc = shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
@@ -464,7 +468,184 @@ def fit_whitened_pca_projections(trace_path: Path, n_calib: int, out_dir: Path) 
     p_pm1 = out_dir / "pca_whitened_pm1.bin"
     W_i8.tofile(p_i8)
     W_pm1.tofile(p_pm1)
+
+    # Also write UNWHITENED top-128 PCA (preserves 90.15% signal variance without amplifying tail noise!)
+    W_raw = Q_rot @ eigvecs[:, :128].T
+    scale_raw = 63.0 / max(float(np.abs(W_raw).max()), 1e-9)
+    np.clip(np.rint(W_raw * scale_raw), -63, 63).astype(np.int8).tofile(out_dir / "pca_unwhite_i8.bin")
+    np.where(W_raw >= 0, 1, -1).astype(np.int8).tofile(out_dir / "pca_unwhite_pm1.bin")
     return p_i8, p_pm1, anisotropy
+
+
+def run_peak_finder(
+    repo_root: Path,
+    weights_path: Path,
+    stream_path: Path,
+    work_dir: Path,
+    workers: int,
+    slice_len: int,
+    trace_len: int,
+    eval_skip: int,
+) -> dict:
+    """
+    Focused Peak-Finder for the two massive Stage A2/A3 breakthroughs:
+      1. Fast-Weight Head: FWK in {4, 6, 8} x FW_TOPK in {32, 64, 96, 128, 192} x rewarm combos
+      2. SEMCACHE: clean zscore=0 sweep over kTE3 in {20, 30, 40, 50, 65, 80, 100} x
+         kGap in {128, 256, 512, 1024} x kK in {32, 48, 64} x unwhitened PCA!
+    """
+    bins = {
+        4: build_tf1_fast_ab(repo_root, work_dir / "build_tf1_fwk4", fwk=4),
+        6: build_tf1_fast_ab(repo_root, work_dir / "build_tf1_fwk6", fwk=6),
+        8: build_tf1_fast_ab(repo_root, work_dir / "build_tf1_fwk8", fwk=8),
+    }
+    offsets = [35_000_000, 95_000_000, 155_000_000, 215_000_000,
+               275_000_000, 345_000_000, 405_000_000, 455_000_000]
+
+    print("\n" + "=" * 96, flush=True)
+    print(f"PEAK-FINDER 1: Fast-Weight Head (FWK=4/6/8 x FW_TOPK=32..192 x rewarm | 8 x {slice_len//1024} KB)", flush=True)
+    print("=" * 96, flush=True)
+    fw_cfgs: List[Tuple[str, int, Dict[str, str]]] = [
+        ("base_k4_top32", 4, {}),
+        ("k4_top64", 4, {"FW_TOPK_RT": "64"}),
+        ("k4_top96", 4, {"FW_TOPK_RT": "96"}),
+        ("k4_top128", 4, {"FW_TOPK_RT": "128"}),
+        ("k4_top192", 4, {"FW_TOPK_RT": "192"}),
+        ("k4_top64_rw15", 4, {"FW_TOPK_RT": "64", "FW_REWARM_KAP": "0.015", "FW_REWARM_TAU": "512"}),
+        ("k4_top128_rw15", 4, {"FW_TOPK_RT": "128", "FW_REWARM_KAP": "0.015", "FW_REWARM_TAU": "512"}),
+        ("k6_top64", 6, {"FW_TOPK_RT": "64"}),
+        ("k8_top64", 8, {"FW_TOPK_RT": "64"}),
+        ("k8_top96_rw15", 8, {"FW_TOPK_RT": "96", "FW_REWARM_KAP": "0.015", "FW_REWARM_TAU": "512"}),
+    ]
+
+    print(
+        f"  {'Config':20s} | {'TF bpb':>8s} | {'FW bpb':>8s} | {'dFW bpb':>9s} | "
+        f"{'Blend bpb':>9s} | {'dBlend KB':>10s} | {'us/B':>6s} | {'Wall':>5s}",
+        flush=True,
+    )
+    print("  " + "-" * 92, flush=True)
+
+    fw_out = []
+    base_fw = base_bl = None
+    for name, fwk, env_add in fw_cfgs:
+        t0 = time.time()
+        bpath = bins[fwk]
+
+        def _run_sl(off: int) -> dict:
+            env = os.environ.copy()
+            env.update(env_add)
+            cmd = [
+                str(bpath), "--mode", "fw",
+                "--weights", str(weights_path),
+                "--stream", str(stream_path),
+                "--offset", str(off),
+                "--length", str(slice_len),
+                "--warmup", "65536",
+            ]
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+            return _parse_kv_line(r.stdout, "RESULT")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            sres = list(ex.map(_run_sl, offsets))
+
+        wall = time.time() - t0
+        tot = sum(s["scored"] for s in sres)
+        tf_bpb = sum(s["tf_bpb"] * s["scored"] for s in sres) / tot
+        fw_bpb = sum(s["fw_bpb"] * s["scored"] for s in sres) / tot
+        bl_bpb = sum(s["blend_bpb"] * s["scored"] for s in sres) / tot
+        us_b = sum(s["us_per_b"] for s in sres) / len(sres)
+        if base_fw is None:
+            base_fw, base_bl = fw_bpb, bl_bpb
+        dfw = fw_bpb - base_fw
+        dbl = bl_bpb - base_bl
+        dbl_kb = dbl * 478_000_000.0 / 8.0 / 1024.0
+        print(
+            f"  {name:20s} | {tf_bpb:8.5f} | {fw_bpb:8.5f} | {dfw:+9.5f} | "
+            f"{bl_bpb:9.5f} | {dbl_kb:+9.1f}K | {us_b:6.1f} | {wall:4.1f}s",
+            flush=True,
+        )
+        fw_out.append({
+            "config": name, "fwk": fwk, "env": env_add,
+            "tf_bpb": round(tf_bpb, 6), "fw_bpb": round(fw_bpb, 6),
+            "delta_fw_bpb": round(dfw, 6), "blend_bpb": round(bl_bpb, 6),
+            "proj_478M_blend_kb": round(dbl_kb, 1), "us_per_b": round(us_b, 2),
+        })
+
+    # SEMCACHE Peak-Finder
+    print("\n" + "=" * 96, flush=True)
+    print(f"PEAK-FINDER 2: SEMCACHE Clean Peak Sweep (kTE3=20..100 x kGap=128..1024 x kK=32..64 x Unwhite PCA)", flush=True)
+    print("=" * 96, flush=True)
+    trace_path = work_dir / f"sem_trace_{trace_len}.bin"
+    if not trace_path.exists():
+        t0 = time.time()
+        print(f"  [Dump] Dumping {trace_len:,} B continuous main articles @ 50,000,000 (cached for instant re-sweeps)...", flush=True)
+        r = subprocess.run([
+            str(bins[4]), "--mode", "dump_sem",
+            "--weights", str(weights_path), "--stream", str(stream_path),
+            "--offset", "50000000", "--length", str(trace_len), "--warmup", "65536",
+            "--dump", str(trace_path),
+        ], capture_output=True, text=True, check=True)
+        print(f"  [Dump DONE in {time.time() - t0:.1f}s] {r.stdout.strip()}", flush=True)
+    else:
+        print(f"  [Dump] Reusing cached trace {trace_path} ({trace_path.stat().st_size/1e9:.2f} GB)", flush=True)
+
+    _, _, aniso = fit_whitened_pca_projections(trace_path, eval_skip, work_dir)
+    p_uw_i8 = work_dir / "pca_unwhite_i8.bin"
+    p_uw_pm1 = work_dir / "pca_unwhite_pm1.bin"
+
+    sem_cfgs: List[Tuple[str, List[str]]] = [
+        ("base_g1024_T20_k32", ["--gap", "1024", "--zscore", "0", "--temp", "20", "--kk", "32", "--pre", "128"]),
+        ("g1024_T30_k32", ["--gap", "1024", "--zscore", "0", "--temp", "30", "--kk", "32", "--pre", "128"]),
+        ("g1024_T40_k32", ["--gap", "1024", "--zscore", "0", "--temp", "40", "--kk", "32", "--pre", "128"]),
+        ("g1024_T50_k32", ["--gap", "1024", "--zscore", "0", "--temp", "50", "--kk", "32", "--pre", "128"]),
+        ("g1024_T65_k32", ["--gap", "1024", "--zscore", "0", "--temp", "65", "--kk", "32", "--pre", "128"]),
+        ("g1024_T80_k32", ["--gap", "1024", "--zscore", "0", "--temp", "80", "--kk", "32", "--pre", "128"]),
+        ("g1024_T100_k32", ["--gap", "1024", "--zscore", "0", "--temp", "100", "--kk", "32", "--pre", "128"]),
+        ("g512_T50_k32", ["--gap", "512", "--zscore", "0", "--temp", "50", "--kk", "32", "--pre", "128"]),
+        ("g256_T50_k32", ["--gap", "256", "--zscore", "0", "--temp", "50", "--kk", "32", "--pre", "128"]),
+        ("g128_T50_k32", ["--gap", "128", "--zscore", "0", "--temp", "50", "--kk", "32", "--pre", "128"]),
+        ("g1024_T50_k48_p192", ["--gap", "1024", "--zscore", "0", "--temp", "50", "--kk", "48", "--pre", "192"]),
+        ("g1024_T50_k64_p256", ["--gap", "1024", "--zscore", "0", "--temp", "50", "--kk", "64", "--pre", "256"]),
+        ("g1024_T65_k64_p256", ["--gap", "1024", "--zscore", "0", "--temp", "65", "--kk", "64", "--pre", "256"]),
+        ("g256_T65_k64_p256", ["--gap", "256", "--zscore", "0", "--temp", "65", "--kk", "64", "--pre", "256"]),
+        ("g1024_T50_uwpca_pm1", ["--gap", "1024", "--zscore", "0", "--temp", "50", "--kk", "32", "--pre", "128", "--proj-bin", str(p_uw_pm1), "--proj-mode", "1"]),
+        ("g1024_T50_uwpca_i8", ["--gap", "1024", "--zscore", "0", "--temp", "50", "--kk", "32", "--pre", "128", "--proj-bin", str(p_uw_i8), "--proj-mode", "2"]),
+    ]
+
+    def _run_sem(item: Tuple[str, List[str]]) -> Tuple[str, dict]:
+        name, extra = item
+        cmd = [
+            str(bins[4]), "--mode", "sem_replay",
+            "--trace", str(trace_path),
+            "--eval-skip", str(eval_skip),
+            "--cen", str(min(eval_skip, 262144)),
+        ] + extra
+        r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return name, _parse_kv_line(r.stdout, "SEM_RESULT")
+
+    t_sw = time.time()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 4)) as ex:
+        raw_out = list(ex.map(_run_sem, sem_cfgs))
+
+    base_delta = raw_out[0][1]["delta_bpb"]
+    print(
+        f"\n  {'Config':22s} | {'TF bpb':>8s} | {'SEM bpb':>8s} | {'Gain bpb':>9s} | "
+        f"{'vs Base':>9s} | {'Proj478M':>9s} | {'Top1Acc':>7s} | {'Time':>5s}",
+        flush=True,
+    )
+    print("  " + "-" * 95, flush=True)
+    sem_out = []
+    for name, d in raw_out:
+        vs_b = (d["delta_bpb"] - base_delta) * 478_000_000.0 / 8.0 / 1024.0
+        print(
+            f"  {name:22s} | {d['tf_bpb']:8.5f} | {d['sem_bpb']:8.5f} | {d['delta_bpb']:+9.5f} | "
+            f"{vs_b:+8.1f}K | {d['proj_478M_kb']:+8.1f}K | {100*d['top1_acc']:6.2f}% | {d['wall_s']:4.1f}s",
+            flush=True,
+        )
+        d["config"] = name
+        d["vs_baseline_kb_478M"] = round(vs_b, 1)
+        sem_out.append(d)
+    print(f"  [SEMCACHE 16-config peak sweep done in {time.time() - t_sw:.1f}s!]", flush=True)
+    return {"fw_peak": fw_out, "sem_peak": sem_out, "anisotropy": aniso}
 
 
 def run_semcache_ab_sweep(
@@ -571,19 +752,21 @@ def main() -> None:
     ap.add_argument("--fw-slice-len", type=int, default=262144, help="Bytes scored per slice x 8 slices (default 256KB x 8 = 2MB)")
     ap.add_argument("--sem-trace-len", type=int, default=2_621_440, help="Continuous main-article bytes for SEMCACHE trace (default 2.62 MB)")
     ap.add_argument("--sem-eval-skip", type=int, default=524_288, help="Warmup/calibration bytes before SEMCACHE eval")
+    ap.add_argument("--phase", choices=["all", "peak"], default="all", help="all: A1+A2+A3; peak: focused FWK/TOPK + SEMCACHE T/gap/kK peak-finder")
     ap.add_argument("--skip-goldmines", action="store_true")
     ap.add_argument("--skip-fw", action="store_true")
     ap.add_argument("--skip-sem", action="store_true")
-    ap.add_argument("--keep-trace", action="store_true")
+    ap.add_argument("--keep-trace", action="store_true", default=True)
     ap.add_argument("--self-test-patch", action="store_true", help="Dry-run test model_opt.cpp patch locally")
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     if args.self_test_patch:
         src = (repo_root / "src" / "tf1" / "opt" / "model_opt.cpp").read_text(encoding="utf-8")
-        patched = patch_model_opt_for_fw_ab(src)
-        assert "fw_dW_loc" in patched and "FW_REWARM_KAP" in patched and "FW_ART_DECAY" in patched
-        print(f"[SELF-TEST PASS] model_opt.cpp runtime FW patch clean ({len(patched):,} chars)")
+        for fwk in (4, 6, 8):
+            patched = patch_model_opt_for_fw_ab(src, fwk=fwk)
+            assert f"FWK = {fwk};" in patched and "fw_dW_loc" in patched and "FW_REWARM_KAP" in patched
+        print(f"[SELF-TEST PASS] model_opt.cpp runtime FW patch clean for FWK=4,6,8 ({len(patched):,} chars)")
         return
 
     work_dir = Path(args.work_dir).resolve()
@@ -604,7 +787,26 @@ def main() -> None:
     assert weights_path.exists(), f"Missing shipped NP2 weights: {weights_path}"
 
     t_all = time.time()
-    summary: dict = {"host_cpus": os.cpu_count(), "workers": args.workers}
+    summary: dict = {"host_cpus": os.cpu_count(), "workers": args.workers, "phase": args.phase}
+
+    if args.phase == "peak":
+        summary["peak"] = run_peak_finder(
+            repo_root=repo_root,
+            weights_path=weights_path,
+            stream_path=stream_local,
+            work_dir=work_dir,
+            workers=args.workers,
+            slice_len=args.fw_slice_len,
+            trace_len=args.sem_trace_len,
+            eval_skip=args.sem_eval_skip,
+        )
+        summary["total_wall_s"] = round(time.time() - t_all, 1)
+        res_path = out_dir / "option_a_peak_results.json"
+        res_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("\n" + "=" * 96, flush=True)
+        print(f"[PEAK-FINDER COMPLETE in {summary['total_wall_s']/60.0:.1f} min!] Saved -> {res_path}", flush=True)
+        print("=" * 96, flush=True)
+        return
 
     # Stage A1: Full 1 GB enwik9 + Metadata goldmines
     if not args.skip_goldmines:

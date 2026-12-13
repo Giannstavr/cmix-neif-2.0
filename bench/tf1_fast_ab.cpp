@@ -563,6 +563,7 @@ struct SemReplayCfg {
   int gap = semantic_cache::kGap;     // default 1024
   int zscore = 0;                     // 0=mean only (baseline), 1=online causal z-score
   int temp_e3 = semantic_cache::kTE3; // default 20
+  int kk = semantic_cache::kK;        // default 32 (up to 64)
   int pre = semantic_cache::kPre;     // default 128
   int flip = semantic_cache::kFlip;   // default 3
   int qp_e3 = semantic_cache::kQpE3;  // default 990
@@ -653,12 +654,16 @@ int run_sem_replay(const std::string& trace_path, const SemReplayCfg& cfg) {
   uint32_t dke[kDedupRt] = {}, dst[kDedupRt] = {};
   uint32_t dstamp = 0;
 
-  // Follower state (exact 4 generations)
+  // Follower state (exact 4 generations, up to 64 neighbours/gen)
+  constexpr int kKMax = 64;
+  constexpr int kNbMax = kKMax * (1 + kG);
+  const int kKRt = std::max(1, std::min(kKMax, cfg.kk));
+  const int kNbRt = kKRt * (1 + kG);
   int fn[1 + kG] = {};
   uint64_t fq[1 + kG] = {};
-  uint64_t fvp[1 + kG][kK] = {};
-  double fsim[1 + kG][kK] = {};
-  uint8_t fal[1 + kG][kK] = {};
+  uint64_t fvp[1 + kG][kKMax] = {};
+  double fsim[1 + kG][kKMax] = {};
+  uint8_t fal[1 + kG][kKMax] = {};
   int ghead = 0;
 
   // Exact bit-level online logistic mixer (1 per bit position 0..7, 6 features):
@@ -727,8 +732,8 @@ int run_sem_replay(const std::string& trace_path, const SemReplayCfg& cfg) {
     const bool s_ok = p1 < static_cast<double>(cfg.sp_e3) / 1000.0;
 
     int nn = 0;
-    uint8_t nbyte[kNb];
-    double nw[kNb];
+    uint8_t nbyte[kNbMax];
+    double nw[kNbMax];
     double wsum = 0.0;
     double smax_cur = 0.0;
     int agr = 0;
@@ -882,8 +887,8 @@ int run_sem_replay(const std::string& trace_path, const SemReplayCfg& cfg) {
         }
 
         int nk = 0;
-        uint32_t kid[kK];
-        double ks[kK];
+        uint32_t kid[kKMax];
+        double ks[kKMax];
         const double qn = n2 > 0 ? 1.0 / std::sqrt(static_cast<double>(n2)) : 0.0;
         __m256i cev[2], cov[2], aev[2], aov[2];
         alignas(32) int8_t ce[kKB], co[kKB];
@@ -915,8 +920,8 @@ int run_sem_replay(const std::string& trace_path, const SemReplayCfg& cfg) {
           const int32_t d = _mm_cvtsi128_si32(w);
           const uint32_t kn2 = static_cast<uint32_t>(_mm_extract_epi32(w, 1));
           const double sim = kn2 > 0 ? d * qn / std::sqrt(static_cast<double>(kn2)) : 0.0;
-          if (nk < kK || sim > ks[nk - 1]) {
-            int j = nk < kK ? nk++ : kK - 1;
+          if (nk < kKRt || sim > ks[nk - 1]) {
+            int j = nk < kKRt ? nk++ : kKRt - 1;
             while (j > 0 && ks[j - 1] < sim) { ks[j] = ks[j - 1]; kid[j] = kid[j - 1]; --j; }
             ks[j] = sim; kid[j] = ri;
           }
@@ -958,7 +963,7 @@ int run_sem_replay(const std::string& trace_path, const SemReplayCfg& cfg) {
           for (int j = 0; j < fn[g]; ++j) if (fal[g][j] && fsim[g][j] > gm) gm = fsim[g][j];
           if (gm < -1e8) continue;
           if (gm > smax_cur) smax_cur = gm;
-          for (int j = 0; j < fn[g] && nn < kNb; ++j) {
+          for (int j = 0; j < fn[g] && nn < kNbRt; ++j) {
             if (!fal[g][j]) continue;
             const uint64_t np = fvp[g][j] + t;
             if (np >= spos || spos - np >= kHist) continue;
@@ -1049,10 +1054,10 @@ int run_sem_replay(const std::string& trace_path, const SemReplayCfg& cfg) {
   // Project to 478 MB text stream (in KB)
   const double proj_kb = delta_bpb * 478000000.0 / 8.0 / 1024.0;
   std::printf(
-      "SEM_RESULT gap=%d zscore=%d proj=%d temp=%d pre=%d flip=%d qp=%d wtmax=%d "
+      "SEM_RESULT gap=%d zscore=%d proj=%d temp=%d kk=%d pre=%d flip=%d qp=%d wtmax=%d "
       "eval_b=%llu wall_s=%.2f tf_bpb=%.6f sem_bpb=%.6f delta_bpb=%+.6f proj_478M_kb=%+.1f "
       "hit_rate=%.4f top1_acc=%.4f avg_nn=%.1f\n",
-      cfg.gap, cfg.zscore, proj_mode, cfg.temp_e3, cfg.pre, cfg.flip, cfg.qp_e3, cfg.wtmax,
+      cfg.gap, cfg.zscore, proj_mode, cfg.temp_e3, kKRt, cfg.pre, cfg.flip, cfg.qp_e3, cfg.wtmax,
       static_cast<unsigned long long>(eval_bytes), wall_s,
       tf_bpb, sem_bpb, delta_bpb, proj_kb,
       queries ? static_cast<double>(hits) / static_cast<double>(queries) : 0.0,
@@ -1086,6 +1091,7 @@ int main(int argc, char** argv) {
     else if (a == "--gap") scfg.gap = std::stoi(next());
     else if (a == "--zscore") scfg.zscore = std::stoi(next());
     else if (a == "--temp") scfg.temp_e3 = std::stoi(next());
+    else if (a == "--kk") scfg.kk = std::stoi(next());
     else if (a == "--pre") scfg.pre = std::stoi(next());
     else if (a == "--flip") scfg.flip = std::stoi(next());
     else if (a == "--qp") scfg.qp_e3 = std::stoi(next());

@@ -114,11 +114,96 @@ def patch_sem_gap2048_zscore(build_dir: Path) -> None:
     patch_sem_zscore(build_dir)
 
 
+def _set_sem_const(build_dir: Path, name: str, old_val: str, new_val: str) -> None:
+    p = build_dir / "src" / "semantic_cache.h"
+    txt = p.read_text(encoding="utf-8")
+    old = f"constexpr int {name} = {old_val};"
+    assert old in txt, f"Cannot locate {old} in semantic_cache.h"
+    p.write_text(txt.replace(old, f"constexpr int {name} = {new_val};", 1), encoding="utf-8")
+
+
+def _set_fw_const(build_dir: Path, name: str, old_val: str, new_val: str) -> None:
+    p = build_dir / "src" / "tf1" / "opt" / "model_opt.cpp"
+    txt = p.read_text(encoding="utf-8")
+    old = f"static constexpr int {name} = {old_val};"
+    assert old in txt, f"Cannot locate {old} in model_opt.cpp"
+    p.write_text(txt.replace(old, f"static constexpr int {name} = {new_val};", 1), encoding="utf-8")
+
+
+def _patch_fw_rewarm(build_dir: Path, kap_add: float = 0.015, tau: float = 512.0) -> None:
+    p = build_dir / "src" / "tf1" / "opt" / "model_opt.cpp"
+    txt = p.read_text(encoding="utf-8")
+    txt = txt.replace("  uint64_t fw_t;", "  uint64_t fw_t;\n  uint64_t fw_art_t;", 1)
+    txt = txt.replace(
+        "    t = 0;  // invalidates the KV rings (validity is [0, t] within an article)\n",
+        "    t = 0;  // invalidates the KV rings (validity is [0, t] within an article)\n    fw_art_t = 0;\n",
+        1,
+    )
+    old_k = (
+        "    const double kap =\n"
+        "        (1500.0e-6 + (6000.0e-6 - 1500.0e-6) / (1.0 + double(fw_t) / 8000.0))\n"
+        "        ;\n"
+        "    fw_t++;"
+    )
+    new_k = (
+        "    const double kap =\n"
+        "        (1500.0e-6 + (6000.0e-6 - 1500.0e-6) / (1.0 + double(fw_t) / 8000.0))\n"
+        f"        + ({kap_add:.6e} / (1.0 + double(fw_art_t) / {tau:.1f}));\n"
+        "    fw_t++;\n    fw_art_t++;"
+    )
+    assert old_k in txt, "Cannot locate kap schedule in model_opt.cpp"
+    p.write_text(txt.replace(old_k, new_k, 1), encoding="utf-8")
+
+
+def patch_sem_t40(build_dir: Path) -> None:
+    _set_sem_const(build_dir, "kTE3", "20", "40")
+
+
+def patch_sem_t50(build_dir: Path) -> None:
+    _set_sem_const(build_dir, "kTE3", "20", "50")
+
+
+def patch_sem_t65(build_dir: Path) -> None:
+    _set_sem_const(build_dir, "kTE3", "20", "65")
+
+
+def patch_fw_topk64(build_dir: Path) -> None:
+    _set_fw_const(build_dir, "FW_TOPK", "32", "64")
+
+
+def patch_fw_topk128(build_dir: Path) -> None:
+    _set_fw_const(build_dir, "FW_TOPK", "32", "128")
+
+
+def patch_fw_k6_topk64(build_dir: Path) -> None:
+    _set_fw_const(build_dir, "FWK", "4", "6")
+    _set_fw_const(build_dir, "FW_TOPK", "32", "64")
+
+
+def patch_fw_k8_topk96_rw(build_dir: Path) -> None:
+    _set_fw_const(build_dir, "FWK", "4", "8")
+    _set_fw_const(build_dir, "FW_TOPK", "32", "96")
+    _patch_fw_rewarm(build_dir, 0.015, 512.0)
+
+
+def patch_combo_t50_k8_top96_rw(build_dir: Path) -> None:
+    patch_sem_t50(build_dir)
+    patch_fw_k8_topk96_rw(build_dir)
+
+
 BUILTIN_VARIANTS: Dict[str, Callable[[Path], None]] = {
     "baseline": patch_none,
     "sem_gap2048": patch_sem_gap2048,
     "sem_zscore": patch_sem_zscore,
     "sem_gap2048_zscore": patch_sem_gap2048_zscore,
+    "sem_t40": patch_sem_t40,
+    "sem_t50": patch_sem_t50,
+    "sem_t65": patch_sem_t65,
+    "fw_topk64": patch_fw_topk64,
+    "fw_topk128": patch_fw_topk128,
+    "fw_k6_topk64": patch_fw_k6_topk64,
+    "fw_k8_topk96_rw": patch_fw_k8_topk96_rw,
+    "combo_t50_k8_top96_rw": patch_combo_t50_k8_top96_rw,
 }
 
 
