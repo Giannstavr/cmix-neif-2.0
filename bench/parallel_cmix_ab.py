@@ -23,6 +23,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -257,18 +258,15 @@ def build_variant_cmix_bench(
         else:
             shutil.copy2(src_p, dst_p)
 
-    # Apply bench stop/window hooks (from verify_baseline.py)
+    # Apply bench stop/window hooks (exact match with verify_baseline.py)
     runner_p = bdir / "src" / "runner.cpp"
     runner_p.write_text(vb.patch_runner_for_bench(runner_p.read_text(encoding="utf-8")), encoding="utf-8")
-    mb_p = bdir / "src" / "metablock.h"
-    mb_p.write_text(vb.patch_metablock_for_bench(mb_p.read_text(encoding="utf-8")), encoding="utf-8")
 
     # Apply optional Pillar 1 INT5 AVX2 + ENC_INT5W container decoder patch
+    cc_flags = "clang++-18 -DBENCH_PROBE=1"
     if enable_int5:
         int5_cpp_patch.apply_all(str(bdir), sparse_priors=False)
-        mk_p = bdir / "makefile"
-        mk_txt = mk_p.read_text(encoding="utf-8")
-        mk_p.write_text(mk_txt.replace("-std=c++20", "-std=c++20 -DNEIF_ALLOW_CUSTOM_WEIGHTS=1"), encoding="utf-8")
+        cc_flags += " -DNEIF_ALLOW_CUSTOM_WEIGHTS=1"
 
     # Apply the variant's own C++ patch
     patch_fn(bdir)
@@ -280,7 +278,7 @@ def build_variant_cmix_bench(
     jobs = str(max(1, (os.cpu_count() or 4) // 2))
     subprocess.run(["make", "clean"], cwd=bdir, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     target = "prof_use" if use_pgo else "cmix"
-    r = subprocess.run(["make", f"-j{jobs}", target], cwd=bdir, capture_output=True, text=True)
+    r = subprocess.run(["make", f"-j{jobs}", target, f"CC={cc_flags}"], cwd=bdir, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"Build failed for variant {variant_name}:\n{r.stderr[-2000:]}")
     out_bin = bdir / "cmix"
@@ -321,9 +319,13 @@ def run_one_variant(
             "BENCH_STREAM_IN": str(stream_path),
             "BENCH_PAYLOAD_OUT": str(payload_path),
             "BENCH_STOP_BYTES": str(stop_bytes),
-            "BENCH_WIN_BYTES": "501070",
+            "BENCH_WIN_STEP": str(vb.WIN_STEP),
             "OMP_NUM_THREADS": "1",
         }
+    )
+
+    win_re = re.compile(
+        r"\[BENCH_WIN\] from=(\d+) to=(\d+) out=(\d+) cum_out=(\d+) bpb=([0-9.]+) rss_mb=([0-9.]+) wall_s=([0-9.]+)"
     )
 
     t0 = time.time()
@@ -338,35 +340,36 @@ def run_one_variant(
     )
     obs = []
     max_rss = 0.0
-    prev_out = 0
+    ref_cum = 0
     assert proc.stdout is not None
     try:
         for line in proc.stdout:
-            if line.startswith("[BENCH_WIN]"):
-                parts = dict(kv.split("=", 1) for kv in line.strip().split()[1:] if "=" in kv)
-                idx = int(parts["idx"])
-                out_b = int(parts["out"])
-                rss = float(parts["rss_mb"])
+            m = win_re.search(line)
+            if m:
+                frm, to = int(m.group(1)), int(m.group(2))
+                win_b, cum_b = int(m.group(3)), int(m.group(4))
+                rss = float(m.group(6))
                 max_rss = max(max_rss, rss)
-                win_b = out_b - prev_out
-                prev_out = out_b
-                ref_b = ref_rows[idx - 1][2]
-                cum_ref = sum(r[2] for r in ref_rows[:idx])
+                idx0 = len(obs)
+                r_frm, r_to, ref_b, _ = ref_rows[idx0]
+                assert frm == r_frm and to == r_to, f"{variant_name}: win mismatch [{frm},{to}] vs [{r_frm},{r_to}]"
+                ref_cum += ref_b
+                idx = idx0 + 1
                 obs.append(
                     {
                         "idx": idx,
                         "ours_b": win_b,
                         "ref_b": ref_b,
                         "diff_b": win_b - ref_b,
-                        "cum_ours_b": out_b,
-                        "cum_ref_b": cum_ref,
-                        "cum_diff_b": out_b - cum_ref,
+                        "cum_ours_b": cum_b,
+                        "cum_ref_b": ref_cum,
+                        "cum_diff_b": cum_b - ref_cum,
                     }
                 )
                 if idx % 4 == 0 or idx == n_wins:
                     print(
-                        f"  [{variant_name:18s}] win {idx:2d}/{n_wins} | "
-                        f"cum={out_b:,} B (ref {cum_ref:,} B | diff={out_b - cum_ref:+,d} B) | "
+                        f"  [{variant_name:24s}] win {idx:2d}/{n_wins} | "
+                        f"cum={cum_b:,} B (ref {ref_cum:,} B | diff={cum_b - ref_cum:+,d} B) | "
                         f"RSS={rss/1024:.2f} GiB | {time.time() - t0:.0f}s",
                         flush=True,
                     )
@@ -378,6 +381,7 @@ def run_one_variant(
 
     if proc.returncode != 0:
         raise RuntimeError(f"Variant {variant_name} failed rc={proc.returncode}")
+    assert len(obs) == n_wins, f"Variant {variant_name}: expected {n_wins} windows, got {len(obs)}"
 
     enc_s = time.time() - t0
     decode_ok = None
@@ -469,9 +473,9 @@ def main() -> None:
         return
 
     zone_wins = {"meta": 8, "census": 27, "full48": 48, "full55": 55}
-    n_wins = zone_wins[args.zone] if args.zone != "custom" else max(1, int(round(args.stop_pct * 10)))
-    stop_bytes = n_wins * 501070
     ref_rows = vb.load_ref_stream_rate(repo_root)
+    n_wins = min(len(ref_rows), zone_wins[args.zone] if args.zone != "custom" else max(1, int(round(args.stop_pct * 10))))
+    stop_bytes = ref_rows[n_wins - 1][1]
 
     if not shutil.which("clang++-18") or not shutil.which("lld-18"):
         print("[Toolchain] Installing clang-18 + lld-18 via install.sh...", flush=True)
